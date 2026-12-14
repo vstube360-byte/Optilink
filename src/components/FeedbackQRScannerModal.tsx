@@ -87,19 +87,19 @@ export const FeedbackQRScannerModal: React.FC<FeedbackQRScannerModalProps> = ({
       const tiers: MediaStreamConstraints[] = [
         {
           video: {
-            facingMode: {ideal: facing},
-            width: {ideal: 1920},
-            height: {ideal: 1080},
-            frameRate: {min: 30, ideal: 60},
-            aspectRatio: {ideal: 16 / 9},
+            facingMode: {exact: facing},
+            width: {min: 1280, ideal: 1920},
+            height: {min: 720, ideal: 1080},
+            frameRate: {ideal: 30},
           },
           audio: false,
         },
         {
           video: {
             facingMode: {ideal: facing},
-            width: {ideal: 1280},
-            height: {ideal: 720},
+            width: {ideal: 1920},
+            height: {ideal: 1080},
+            frameRate: {ideal: 30},
           },
           audio: false,
         },
@@ -128,6 +128,26 @@ export const FeedbackQRScannerModal: React.FC<FeedbackQRScannerModalProps> = ({
       if (!stream) {
         setError('Unable to access camera on this device.');
         return;
+      }
+
+      // Enable continuous autofocus if the camera exposes it without touching resolution
+      const track = stream.getVideoTracks()[0];
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() as Record<string, unknown>;
+          if (
+            Array.isArray(caps.focusMode) &&
+            caps.focusMode.includes('continuous')
+          ) {
+            await track.applyConstraints({
+              advanced: [
+                {focusMode: 'continuous'} as unknown as MediaTrackConstraintSet,
+              ],
+            });
+          }
+        } catch {
+          // Keep sharp acquired stream
+        }
       }
 
       streamRef.current = stream;

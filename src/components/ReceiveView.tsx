@@ -37,7 +37,7 @@ import type {
   WorkerOutboundMessage,
 } from '../workers/decoder.worker';
 
-type CameraPreset = 'auto60' | '1080p60' | '4k60';
+type CameraPreset = 'sharp' | '4k' | '60fps';
 type ReceiveOpticalPreset = 'qr2' | 'qr4' | 'cimbar';
 
 interface CameraStats {
@@ -47,6 +47,11 @@ interface CameraStats {
   measuredFps: number;
   videoModeLocked: boolean;
 }
+
+const IS_IOS_WEBKIT =
+  typeof navigator !== 'undefined' &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
 interface MissingQRModalData {
   sessionId: number;
@@ -91,11 +96,17 @@ export const ReceiveView: React.FC = () => {
   const mode: OpticalMode = preset === 'cimbar' ? 'cimbar' : 'qr';
   const qrCount: 2 | 4 = preset === 'qr4' ? 4 : 2;
 
-  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('auto60');
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('sharp');
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraStats, setCameraStats] = useState<CameraStats | null>(null);
   const [constraintNote, setConstraintNote] = useState<string | null>(null);
+  const [zoomRange, setZoomRange] = useState<{min: number; max: number} | null>(
+    null
+  );
+  const [zoomLevel, setZoomLevel] = useState<number>(1);
+  const [rearCameras, setRearCameras] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
 
   const [focusLocked, setFocusLocked] = useState<boolean>(false);
   const [exposureLocked, setExposureLocked] = useState<boolean>(false);
@@ -214,6 +225,8 @@ export const ReceiveView: React.FC = () => {
     }
     setCameraActive(false);
     setCameraStats(null);
+    setZoomRange(null);
+    setZoomLevel(1);
     setFocusLocked(false);
     setExposureLocked(false);
     setQuadLocked([false, false, false, false]);
@@ -417,7 +430,9 @@ export const ReceiveView: React.FC = () => {
       const activeMode = modeRef.current;
       const activeQrCount = qrCountRef.current;
 
+      // On iPadOS/iOS WebKit, direct 2D canvas drawImage avoids Safari createImageBitmap(video) blur/scaling quirks.
       if (
+        !IS_IOS_WEBKIT &&
         typeof createImageBitmap !== 'undefined' &&
         offscreenSupportedRef.current
       ) {
@@ -437,7 +452,12 @@ export const ReceiveView: React.FC = () => {
                 mode: activeMode,
                 qrCount: activeQrCount,
                 bitmap,
-                targetSize: activeMode === 'cimbar' ? 960 : 1440,
+                targetSize:
+                  activeMode === 'cimbar'
+                    ? 960
+                    : activeQrCount === 4
+                      ? 1600
+                      : 1920,
               } satisfies WorkerInboundMessage,
               [bitmap]
             );
@@ -457,16 +477,21 @@ export const ReceiveView: React.FC = () => {
       }
 
       if (activeMode === 'qr' && activeQrCount === 2) {
-        const dstW = Math.min(video.videoWidth, 1280);
+        // Keep native 1:1 pixels up to 1920px wide (zero softening downscale on 1080p iPad feeds)
+        const dstW = Math.min(video.videoWidth, 1920);
         const scale = dstW / video.videoWidth;
         const dstH = Math.max(180, Math.round(video.videoHeight * scale));
-        canvas.width = dstW;
-        canvas.height = dstH;
+        if (canvas.width !== dstW || canvas.height !== dstH) {
+          canvas.width = dstW;
+          canvas.height = dstH;
+        }
         const ctx = canvas.getContext('2d', {willReadFrequently: true});
         if (!ctx) {
           workerBusyRef.current = false;
           return false;
         }
+        ctx.imageSmoothingEnabled = dstW !== video.videoWidth;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(video, 0, 0, dstW, dstH);
         const imgData = ctx.getImageData(0, 0, dstW, dstH);
         worker.postMessage(
@@ -485,14 +510,18 @@ export const ReceiveView: React.FC = () => {
       }
 
       const srcMin = Math.min(video.videoWidth, video.videoHeight);
-      const dstSize = Math.min(srcMin, activeMode === 'qr' ? 1440 : 960);
-      canvas.width = dstSize;
-      canvas.height = dstSize;
+      const dstSize = Math.min(srcMin, activeMode === 'qr' ? 1600 : 960);
+      if (canvas.width !== dstSize || canvas.height !== dstSize) {
+        canvas.width = dstSize;
+        canvas.height = dstSize;
+      }
       const ctx = canvas.getContext('2d', {willReadFrequently: true});
       if (!ctx) {
         workerBusyRef.current = false;
         return false;
       }
+      ctx.imageSmoothingEnabled = dstSize !== srcMin;
+      ctx.imageSmoothingQuality = 'high';
       const sx = Math.floor((video.videoWidth - srcMin) / 2);
       const sy = Math.floor((video.videoHeight - srcMin) / 2);
       ctx.drawImage(video, sx, sy, srcMin, srcMin, 0, 0, dstSize, dstSize);
@@ -795,14 +824,15 @@ export const ReceiveView: React.FC = () => {
   );
 
   /**
-   * Forces iPadOS Safari AVFoundation into true 60fps 16:9 VIDEO mode instead of low-fps 4:3 Photo mode.
-   * Explicitly enforces `frameRate: { min: 50, ideal: 60 }` and `aspectRatio: { ideal: 16 / 9 }`,
-   * and verifies the negotiated track `frameRate >= 48` before accepting a 4K stream (otherwise drops
-   * cleanly to 1080p 60fps Video Mode so iPad Safari never falls back to 24–30fps photo preset).
+   * Opens the crispest native rear-camera stream on iPadOS Safari without forcing
+   * 60fps binned/soft video modes or calling resolution-wiping applyConstraints.
    */
   const startCamera = useCallback(
-    async (presetOverride?: CameraPreset) => {
+    async (presetOverride?: CameraPreset, deviceIdOverride?: string | null) => {
       const activePreset = presetOverride ?? cameraPreset;
+      const activeDeviceId =
+        deviceIdOverride !== undefined ? deviceIdOverride : selectedDeviceId;
+
       stopUploadedVideoScan();
       stopCamera();
       setCameraError(null);
@@ -817,47 +847,58 @@ export const ReceiveView: React.FC = () => {
         return;
       }
 
-      const tier4K60: MediaStreamConstraints = {
+      const rearBase: MediaTrackConstraints = activeDeviceId
+        ? {deviceId: {exact: activeDeviceId}}
+        : {facingMode: {exact: 'environment'}};
+      const rearIdeal: MediaTrackConstraints = activeDeviceId
+        ? {deviceId: {ideal: activeDeviceId}}
+        : {facingMode: {ideal: 'environment'}};
+
+      // Native sharp 1080p@30fps (full unbinned sensor + continuous autofocus on iPadOS!)
+      const tierSharp1080Exact: MediaStreamConstraints = {
         video: {
-          facingMode: {ideal: 'environment'},
-          width: {ideal: 3840},
-          height: {ideal: 2160},
-          aspectRatio: {ideal: 16 / 9},
-          frameRate: {min: 50, ideal: 60},
+          ...rearBase,
+          width: {min: 1280, ideal: 1920},
+          height: {min: 720, ideal: 1080},
+          frameRate: {ideal: 30, max: 60},
         },
         audio: false,
       };
 
+      const tierSharp1080Ideal: MediaStreamConstraints = {
+        video: {
+          ...rearIdeal,
+          width: {ideal: 1920},
+          height: {ideal: 1080},
+          frameRate: {ideal: 30},
+        },
+        audio: false,
+      };
+
+      // Ultra-sharp 4K@30fps for dense Quad-QR
+      const tierSharp4K: MediaStreamConstraints = {
+        video: {
+          ...rearBase,
+          width: {min: 1920, ideal: 3840},
+          height: {min: 1080, ideal: 2160},
+          frameRate: {ideal: 30},
+        },
+        audio: false,
+      };
+
+      // High-fps 1080p60 with strict minimum HD floor (never allows 640x360 downgrade!)
       const tier1080p60: MediaStreamConstraints = {
         video: {
-          facingMode: {ideal: 'environment'},
-          width: {ideal: 1920},
-          height: {ideal: 1080},
-          aspectRatio: {ideal: 16 / 9},
-          frameRate: {min: 50, ideal: 60},
-        },
-        audio: false,
-      };
-
-      const tier720p60: MediaStreamConstraints = {
-        video: {
-          facingMode: {ideal: 'environment'},
-          width: {ideal: 1280},
-          height: {ideal: 720},
-          aspectRatio: {ideal: 16 / 9},
-          frameRate: {min: 50, ideal: 60},
-        },
-        audio: false,
-      };
-
-      const tierFallbackVideo: MediaStreamConstraints = {
-        video: {
-          facingMode: {ideal: 'environment'},
-          width: {ideal: 1920},
-          height: {ideal: 1080},
-          aspectRatio: {ideal: 16 / 9},
+          ...rearBase,
+          width: {min: 1280, ideal: 1920},
+          height: {min: 720, ideal: 1080},
           frameRate: {ideal: 60},
         },
+        audio: false,
+      };
+
+      const tierRearBasic: MediaStreamConstraints = {
+        video: rearIdeal,
         audio: false,
       };
 
@@ -866,53 +907,36 @@ export const ReceiveView: React.FC = () => {
         audio: false,
       };
 
-      // Choose constraint order based on preset; always require true 60fps Video Mode first!
       const orderedTiers =
-        activePreset === '1080p60'
-          ? [tier1080p60, tier720p60, tierFallbackVideo, tierGeneric]
-          : activePreset === '4k60'
-            ? [tier4K60, tier1080p60, tierFallbackVideo, tierGeneric]
-            : // Auto 60fps: try 4K60 first, verify >=48fps (rejects Safari 4K photo preset!), else lock 1080p60!
-              [tier4K60, tier1080p60, tier720p60, tierFallbackVideo, tierGeneric];
+        activePreset === '4k'
+          ? [
+              tierSharp4K,
+              tierSharp1080Exact,
+              tierSharp1080Ideal,
+              tierRearBasic,
+              tierGeneric,
+            ]
+          : activePreset === '60fps'
+            ? [
+                tier1080p60,
+                tierSharp1080Exact,
+                tierSharp1080Ideal,
+                tierRearBasic,
+                tierGeneric,
+              ]
+            : [
+                tierSharp1080Exact,
+                tierSharp1080Ideal,
+                tierRearBasic,
+                tierGeneric,
+              ];
 
       let stream: MediaStream | null = null;
       let lastErr: unknown = null;
 
-      for (let i = 0; i < orderedTiers.length; i++) {
-        const constraints = orderedTiers[i];
+      for (const constraints of orderedTiers) {
         try {
-          const candidate =
-            await navigator.mediaDevices.getUserMedia(constraints);
-          const track = candidate.getVideoTracks()[0];
-          const settings = track.getSettings();
-          const reportedFps = settings.frameRate ?? 0;
-
-          // If iPadOS Safari silently opened 4K in low-fps Photo Mode (<48fps), reject it and step to 1080p60 Video Mode!
-          const isHighResAttempt =
-            constraints === tier4K60 && i < orderedTiers.length - 1;
-          if (
-            isHighResAttempt &&
-            activePreset === 'auto60' &&
-            reportedFps > 0 &&
-            reportedFps < 48
-          ) {
-            candidate.getTracks().forEach((t) => t.stop());
-            continue;
-          }
-
-          // Re-assert 60fps continuous video constraints right after acquisition (iOS WebKit lock)
-          if (reportedFps < 55 && typeof track.applyConstraints === 'function') {
-            try {
-              await track.applyConstraints({
-                frameRate: {ideal: 60},
-                aspectRatio: {ideal: 16 / 9},
-              });
-            } catch {
-              // Keep acquired stream
-            }
-          }
-
-          stream = candidate;
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
           break;
         } catch (err) {
           lastErr = err;
@@ -930,6 +954,65 @@ export const ReceiveView: React.FC = () => {
 
       streamRef.current = stream;
       const track = stream.getVideoTracks()[0];
+
+      // Only enable continuous autofocus & inspect zoom capability — NEVER overwrite width/height/fps!
+      if (track && typeof track.getCapabilities === 'function') {
+        try {
+          const caps = track.getCapabilities() as Record<string, unknown>;
+          const focusUpdates: Record<string, unknown> = {};
+          if (
+            Array.isArray(caps.focusMode) &&
+            caps.focusMode.includes('continuous')
+          ) {
+            focusUpdates.focusMode = 'continuous';
+          }
+          if (
+            Array.isArray(caps.exposureMode) &&
+            caps.exposureMode.includes('continuous')
+          ) {
+            focusUpdates.exposureMode = 'continuous';
+          }
+          if (Object.keys(focusUpdates).length > 0) {
+            await track.applyConstraints({
+              advanced: [focusUpdates as MediaTrackConstraintSet],
+            });
+          }
+
+          const zCap = caps.zoom as {min?: number; max?: number} | undefined;
+          if (
+            zCap &&
+            typeof zCap.min === 'number' &&
+            typeof zCap.max === 'number' &&
+            zCap.max > zCap.min + 0.25
+          ) {
+            setZoomRange({min: zCap.min, max: zCap.max});
+            const curZoom = (
+              track.getSettings() as Record<string, unknown>
+            ).zoom;
+            setZoomLevel(typeof curZoom === 'number' ? curZoom : zCap.min);
+          } else {
+            setZoomRange(null);
+            setZoomLevel(1);
+          }
+        } catch {
+          // Keep native sharp stream untouched
+        }
+      }
+
+      // Discover additional rear lenses (e.g., iPad Pro Wide vs Ultra-Wide macro lens)
+      if (navigator.mediaDevices.enumerateDevices) {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+          const backs = videoInputs.filter((d) =>
+            /back|rear|environment|wide|tele/i.test(d.label)
+          );
+          setRearCameras(backs.length > 1 ? backs : []);
+        } catch {
+          // Optional
+        }
+      }
+
       const settings = track.getSettings();
       const reportedFps = Math.round(settings.frameRate || 0);
 
@@ -938,13 +1021,33 @@ export const ReceiveView: React.FC = () => {
         height: settings.height || 0,
         reportedFps,
         measuredFps: reportedFps,
-        videoModeLocked: reportedFps >= 48,
+        videoModeLocked: (settings.width || 0) >= 1280,
       });
 
       if (videoRef.current) {
-        videoRef.current.srcObject = stream;
+        const vid = videoRef.current;
+        vid.srcObject = stream;
+        vid.onloadedmetadata = () => {
+          if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+            setCameraStats((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    width: vid.videoWidth,
+                    height: vid.videoHeight,
+                  }
+                : {
+                    width: vid.videoWidth,
+                    height: vid.videoHeight,
+                    reportedFps,
+                    measuredFps: reportedFps,
+                    videoModeLocked: vid.videoWidth >= 1280,
+                  }
+            );
+          }
+        };
         try {
-          await videoRef.current.play();
+          await vid.play();
         } catch {
           // Handled via muted + playsInline
         }
@@ -966,8 +1069,42 @@ export const ReceiveView: React.FC = () => {
       setCameraActive(true);
       startCaptureLoop();
     },
-    [cameraPreset, startCaptureLoop, stopCamera, stopUploadedVideoScan]
+    [
+      cameraPreset,
+      selectedDeviceId,
+      startCaptureLoop,
+      stopCamera,
+      stopUploadedVideoScan,
+    ]
   );
+
+  // Apply optical/hardware zoom so iPad can scan tack-sharp from comfortable focus distance (~25-35cm)
+  const applyCameraZoom = async (targetZoom: number) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || !zoomRange) return;
+    const clamped = Math.max(zoomRange.min, Math.min(zoomRange.max, targetZoom));
+    try {
+      await track.applyConstraints({
+        advanced: [{zoom: clamped} as unknown as MediaTrackConstraintSet],
+      });
+      setZoomLevel(clamped);
+    } catch {
+      // Ignore unsupported zoom steps
+    }
+  };
+
+  // Switch between multiple rear lenses (e.g. Wide vs Ultra-Wide macro on iPad Pro)
+  const handleCycleRearLens = () => {
+    if (rearCameras.length < 2) return;
+    const currentId =
+      selectedDeviceId ??
+      streamRef.current?.getVideoTracks()[0]?.getSettings().deviceId ??
+      rearCameras[0].deviceId;
+    const idx = rearCameras.findIndex((c) => c.deviceId === currentId);
+    const next = rearCameras[(idx + 1) % rearCameras.length];
+    setSelectedDeviceId(next.deviceId);
+    void startCamera(cameraPreset, next.deviceId);
+  };
 
   // Toggle Autofocus Lock via MediaStreamTrack.applyConstraints
   const toggleFocusLock = async () => {
@@ -1042,16 +1179,39 @@ export const ReceiveView: React.FC = () => {
     }, 1100);
 
     const track = streamRef.current?.getVideoTracks()[0];
-    if (!track) return;
+    if (!track || typeof track.getCapabilities !== 'function') return;
     try {
-      await track.applyConstraints({
-        advanced: [
-          {
-            focusMode: 'single-shot',
-            pointsOfInterest: [{x: relX, y: relY}],
-          } as unknown as MediaTrackConstraintSet,
-        ],
-      });
+      const caps = track.getCapabilities() as Record<string, unknown>;
+      const focusModes = Array.isArray(caps.focusMode) ? caps.focusMode : [];
+      if (focusModes.includes('single-shot')) {
+        await track.applyConstraints({
+          advanced: [
+            {
+              focusMode: 'single-shot',
+              pointsOfInterest: [{x: relX, y: relY}],
+            } as unknown as MediaTrackConstraintSet,
+          ],
+        });
+        // Restore continuous autofocus after refocusing unless the user locked focus
+        if (!focusLocked && focusModes.includes('continuous')) {
+          window.setTimeout(() => {
+            if (!streamRef.current) return;
+            void track
+              .applyConstraints({
+                advanced: [
+                  {focusMode: 'continuous'} as unknown as MediaTrackConstraintSet,
+                ],
+              })
+              .catch(() => {});
+          }, 900);
+        }
+      } else if (focusModes.includes('continuous')) {
+        await track.applyConstraints({
+          advanced: [
+            {focusMode: 'continuous'} as unknown as MediaTrackConstraintSet,
+          ],
+        });
+      }
       setConstraintNote(null);
     } catch {
       // Visual focus bracket remains active
@@ -1239,9 +1399,9 @@ export const ReceiveView: React.FC = () => {
               playsInline
               muted
               autoPlay
-              className={`h-full w-full ${
-                videoScanState ? 'object-contain' : 'object-cover'
-              } ${cameraActive || videoScanState ? 'opacity-100' : 'opacity-0'}`}
+              className={`h-full w-full object-contain ${
+                cameraActive || videoScanState ? 'opacity-100' : 'opacity-0'
+              }`}
             />
 
             {/* Alignment Reticles: 2x1 Dual-QR, 2x2 Quad-QR, or 1x1 Cimbar (camera mode) */}
@@ -1340,7 +1500,7 @@ export const ReceiveView: React.FC = () => {
                     className="flex min-h-[48px] items-center gap-2 rounded-xl bg-sky-600 px-6 py-2.5 text-sm font-semibold text-white whitespace-nowrap hover:bg-sky-500 active:scale-[0.98]"
                   >
                     <Camera className="h-4 w-4 shrink-0" />
-                    <span>Start 60 FPS Camera</span>
+                    <span>Start Sharp Camera</span>
                   </button>
 
                   <button
@@ -1407,13 +1567,13 @@ export const ReceiveView: React.FC = () => {
           {/* Camera Optics, Upload Video & 60fps Video Mode Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#111622] px-4 py-3">
             <div className="flex flex-wrap items-center gap-2">
-              {/* Video Mode Resolution Preset */}
+              {/* Sharp Native Camera Resolution Preset */}
               <div className="flex items-center rounded-xl border border-slate-800 bg-slate-950 p-0.5">
                 {(
                   [
-                    {id: 'auto60', label: 'Auto 60'},
-                    {id: '1080p60', label: '1080p 60'},
-                    {id: '4k60', label: '4K 60'},
+                    {id: 'sharp', label: 'Sharp HD'},
+                    {id: '4k', label: '4K Sharp'},
+                    {id: '60fps', label: '1080p 60'},
                   ] as const
                 ).map((camOpt) => (
                   <button
@@ -1436,6 +1596,38 @@ export const ReceiveView: React.FC = () => {
                   </button>
                 ))}
               </div>
+
+              {cameraActive && zoomRange && (
+                <div className="flex items-center rounded-xl border border-slate-800 bg-slate-950 p-0.5">
+                  {[1, 1.5, 2]
+                    .filter((z) => z >= zoomRange.min && z <= zoomRange.max)
+                    .map((z) => (
+                      <button
+                        key={z}
+                        type="button"
+                        onClick={() => void applyCameraZoom(z)}
+                        className={`min-h-[38px] rounded-lg px-2 py-1 font-mono text-[11px] font-medium whitespace-nowrap transition-colors ${
+                          Math.abs(zoomLevel - z) < 0.15
+                            ? 'bg-sky-600 text-white'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {z}×
+                      </button>
+                    ))}
+                </div>
+              )}
+
+              {cameraActive && rearCameras.length > 1 && (
+                <button
+                  type="button"
+                  onClick={handleCycleRearLens}
+                  className="flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 whitespace-nowrap transition-colors hover:bg-slate-800"
+                >
+                  <Camera className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span>Switch Lens</span>
+                </button>
+              )}
 
               <button
                 type="button"

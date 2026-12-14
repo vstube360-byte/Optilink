@@ -130,13 +130,13 @@ function getImageDataFromBitmap(
   let dstH: number;
 
   if (mode === 'qr' && qrCount === 2) {
-    // Preserve widescreen 16:9 / 2:1 framing for simultaneous Left + Right QR codes
-    const maxW = Math.min(bitmap.width, Math.max(1280, targetSize));
+    // Preserve native 1080p widescreen framing (up to 1920px wide) without blurring downscale
+    const maxW = Math.min(bitmap.width, Math.max(1920, targetSize));
     const scale = maxW / bitmap.width;
     dstW = Math.max(320, Math.round(bitmap.width * scale));
     dstH = Math.max(180, Math.round(bitmap.height * scale));
   } else {
-    // Center square crop for 2x2 Quad-QR (up to 1440px) or Cimbar matrix (960px)
+    // Center square crop for 2x2 Quad-QR (up to 1600px) or Cimbar matrix (960px)
     const srcMin = Math.min(bitmap.width, bitmap.height);
     sx = Math.floor((bitmap.width - srcMin) / 2);
     sy = Math.floor((bitmap.height - srcMin) / 2);
@@ -152,8 +152,55 @@ function getImageDataFromBitmap(
   }
   if (!offscreenCtx) return null;
 
+  offscreenCtx.imageSmoothingEnabled = dstW !== sw || dstH !== sh;
+  if ('imageSmoothingQuality' in offscreenCtx) {
+    offscreenCtx.imageSmoothingQuality = 'high';
+  }
   offscreenCtx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, dstW, dstH);
   return offscreenCtx.getImageData(0, 0, dstW, dstH);
+}
+
+/**
+ * Fast 3x3 luminance unsharp-mask filter used only as a rescue pass on missed QR slots
+ * to recover finder patterns and module edges from mild focus softness or screen moire.
+ */
+function sharpenGrayscaleSlice(src: ImageData): ImageData {
+  const w = src.width;
+  const h = src.height;
+  const s = src.data;
+  const lum = new Uint8Array(w * h);
+  for (let i = 0, p = 0; i < lum.length; i++, p += 4) {
+    lum[i] = (s[p] * 77 + s[p + 1] * 150 + s[p + 2] * 29) >> 8;
+  }
+
+  const out = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    const isEdgeY = y === 0 || y === h - 1;
+    for (let x = 0; x < w; x++) {
+      const idx = rowOff + x;
+      let v: number;
+      if (isEdgeY || x === 0 || x === w - 1) {
+        v = lum[idx];
+      } else {
+        // 5*center - (up + down + left + right) boosts crisp dark/light module transitions
+        v =
+          lum[idx] * 5 -
+          lum[idx - 1] -
+          lum[idx + 1] -
+          lum[idx - w] -
+          lum[idx + w];
+        if (v < 0) v = 0;
+        else if (v > 255) v = 255;
+      }
+      const p = idx * 4;
+      out[p] = v;
+      out[p + 1] = v;
+      out[p + 2] = v;
+      out[p + 3] = 255;
+    }
+  }
+  return new ImageData(out, w, h);
 }
 
 /**
@@ -213,9 +260,9 @@ async function decodeSingleQRSliceWithJsQR(
 
 /**
  * Simultaneous Multi-QR Decoder (Dual 2x1 OR Quad 2x2):
- * 1. Runs zxing-wasm multi-symbol scan (`maxNumberOfSymbols: 4 | 6`) across the full frame.
+ * 1. Runs zxing-wasm multi-symbol scan (`tryHarder: true`, `tryRotate: true`) across the full frame.
  * 2. If any slot (0..1 for Dual, 0..3 for Quad) was missed, slices overlapped regions (0..54% / 46..100%)
- *    and rescues each missing slot with zxing-wasm + jsQR fallback.
+ *    and rescues each missing slot with zxing-wasm, sharpened unsharp-mask retry, and jsQR fallback.
  */
 async function decodeMultiQRImageData(
   imageData: ImageData,
@@ -249,13 +296,13 @@ async function decodeMultiQRImageData(
     return null;
   };
 
-  // Pass 1: Fast native C++ multi-symbol scan via zxing-wasm
+  // Pass 1: Native C++ multi-symbol scan via zxing-wasm with tryHarder + tryRotate
   if (zxingReady) {
     try {
       const results = await readBarcodes(imageData, {
         formats: ['QRCode'],
-        tryHarder: false,
-        tryRotate: false,
+        tryHarder: true,
+        tryRotate: true,
         tryInvert: false,
         maxNumberOfSymbols: qrCount === 4 ? 6 : 4,
         binarizer: 'LocalAverage',
@@ -298,13 +345,13 @@ async function decodeMultiQRImageData(
     }
   }
 
-  // Pass 2: Overlapped region rescue for any missing slots
+  // Pass 2: Overlapped region rescue for any missing slots (including unsharp-mask sharpen fallback)
   const w = imageData.width;
   const h = imageData.height;
-  const xEndLeft = Math.floor(w * 0.54);
-  const xStartRight = Math.floor(w * 0.46);
-  const yEndTop = Math.floor(h * 0.54);
-  const yStartBottom = Math.floor(h * 0.46);
+  const xEndLeft = Math.floor(w * 0.55);
+  const xStartRight = Math.floor(w * 0.45);
+  const yEndTop = Math.floor(h * 0.55);
+  const yStartBottom = Math.floor(h * 0.45);
 
   const regions: ReadonlyArray<{
     slot: 0 | 1 | 2 | 3;
@@ -340,8 +387,8 @@ async function decodeMultiQRImageData(
       try {
         const res = await readBarcodes(slice, {
           formats: ['QRCode'],
-          tryHarder: false,
-          tryRotate: false,
+          tryHarder: true,
+          tryRotate: true,
           tryInvert: false,
           maxNumberOfSymbols: 1,
           binarizer: 'LocalAverage',
@@ -361,6 +408,36 @@ async function decodeMultiQRImageData(
     if (!found) {
       found = await decodeSingleQRSliceWithJsQR(slice, reg.slot);
       if (found && engine === 'none') engine = 'jsqr';
+    }
+
+    // Rescue Pass 3: Sharpen mild focus blur / screen moire and retry on missed slot
+    if (!found) {
+      const sharpSlice = sharpenGrayscaleSlice(slice);
+      if (zxingReady) {
+        try {
+          const res = await readBarcodes(sharpSlice, {
+            formats: ['QRCode'],
+            tryHarder: true,
+            tryRotate: true,
+            tryInvert: false,
+            maxNumberOfSymbols: 1,
+            binarizer: 'LocalAverage',
+          });
+          if (res.length > 0) {
+            const pkt = extractPacketFromZXing(res[0]);
+            if (pkt) {
+              found = {packet: pkt, slot: reg.slot};
+              engine = 'zxing-wasm';
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!found) {
+        found = await decodeSingleQRSliceWithJsQR(sharpSlice, reg.slot);
+        if (found && engine === 'none') engine = 'jsqr';
+      }
     }
 
     if (found) {
